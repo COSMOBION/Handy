@@ -525,6 +525,16 @@
             "bottom": "Bottom",
             "top": "Top"
           }
+        },
+        "cardColor": {
+          "title": "Overlay Card Color",
+          "description": "Background color of the floating recording overlay card.",
+          "reset": "Reset"
+        },
+        "waveColor": {
+          "title": "Voice Wave Color",
+          "description": "Color of the voice waveform lines and live caret.",
+          "reset": "Reset"
         }
       },
       "pasteMethod": {

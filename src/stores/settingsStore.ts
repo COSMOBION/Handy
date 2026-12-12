@@ -187,6 +187,10 @@ const settingUpdaters: {
     }
   },
   overlay_style: (value) => commands.changeOverlayStyleSetting(value as string),
+  overlay_card_color: (value) =>
+    commands.changeOverlayCardColorSetting(value as string),
+  overlay_wave_color: (value) =>
+    commands.changeOverlayWaveColorSetting(value as string),
   vad_enabled: (value) => commands.changeVadEnabledSetting(value as boolean),
   long_form_chunking: (value) =>
     commands.changeLongFormChunkingSetting(value as boolean),

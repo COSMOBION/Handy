@@ -780,6 +780,58 @@ pub fn change_overlay_style_setting(app: AppHandle, style: String) -> Result<(),
     Ok(())
 }
 
+fn normalize_hex_color(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('#')
+        && trimmed.len() == 7
+        && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        trimmed.to_lowercase()
+    } else {
+        fallback.to_string()
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_overlay_card_color_setting(app: AppHandle, color: String) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.overlay_card_color = normalize_hex_color(&color, "#14161b");
+    let card_color = settings.overlay_card_color.clone();
+    let wave_color = settings.overlay_wave_color.clone();
+    settings::write_settings(&app, settings);
+
+    let _ = app.emit(
+        "overlay-colors-changed",
+        serde_json::json!({
+            "cardColor": card_color,
+            "waveColor": wave_color,
+        }),
+    );
+
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_overlay_wave_color_setting(app: AppHandle, color: String) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.overlay_wave_color = normalize_hex_color(&color, "#7dd3fc");
+    let card_color = settings.overlay_card_color.clone();
+    let wave_color = settings.overlay_wave_color.clone();
+    settings::write_settings(&app, settings);
+
+    let _ = app.emit(
+        "overlay-colors-changed",
+        serde_json::json!({
+            "cardColor": card_color,
+            "waveColor": wave_color,
+        }),
+    );
+
+    Ok(())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn change_debug_mode_setting(app: AppHandle, enabled: bool) -> Result<(), String> {

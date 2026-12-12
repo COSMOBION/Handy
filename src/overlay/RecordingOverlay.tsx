@@ -27,42 +27,38 @@ type OverlayState =
 const isNoticeState = (state: OverlayState) =>
   state === "notice" || state === "live_notice";
 
-// Number of reactive bars in the waveform (the simple, smoothed style shared by
-// every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
-const WAVE_BARS = 9;
-
-// Only call out a model load in the Live preview once it has run this long.
-// Warm loads finish in well under this (~0.2s on Apple Silicon, ~1.5s on a
-// Windows CPU backend), so the common case never flashes a loading notice while
-// the user is speaking; cold loads can take 40s+.
 const SLOW_MODEL_LOAD_MS = 2000;
-
-// Matches the delay in `hide_recording_overlay`, so a notice can fade out.
 const OVERLAY_FADE_MS = 300;
-
-// 13px padding on each side, the 16px badge and its 7px gap.
 const NOTICE_PILL_CHROME = 49;
+
+const DEFAULT_CARD_COLOR = "#14161b";
+const DEFAULT_WAVE_COLOR = "#7dd3fc";
+
+// 5 harmonic layers: quiet = 1 calm line; medium = 3 lines; loud = 5 interwoven translucent lines
+const LAYER_CFG = [
+  { freq: 11.0, speed: 1.15, ph: 0.0, ampMul: 1.0, threshold: 0.0, maxOp: 0.58 },
+  { freq: 14.5, speed: 1.35, ph: 1.6, ampMul: 0.88, threshold: 0.1, maxOp: 0.36 },
+  { freq: 8.5, speed: 0.95, ph: 3.1, ampMul: 0.94, threshold: 0.14, maxOp: 0.32 },
+  { freq: 19.0, speed: 1.55, ph: 0.9, ampMul: 0.72, threshold: 0.32, maxOp: 0.22 },
+  { freq: 24.0, speed: 1.8, ph: 4.2, ampMul: 0.62, threshold: 0.5, maxOp: 0.16 },
+] as const;
 
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
   const [isVisible, setIsVisible] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [state, setState] = useState<OverlayState>("recording");
-  // `Stream::play()` returning does not mean hardware callbacks are flowing.
-  // Stay visually in an arming state until the backend processes the first
-  // actual microphone sample chunk.
   const [captureReady, setCaptureReady] = useState(false);
-  // Recording starts while the model loads in the background. Say so, otherwise
-  // a cold start looks like an empty Live preview that ignores speech, then a
-  // hung "Transcribing..." spinner. Once recording stops, any in-flight load is
-  // the wait, so the working label reflects it immediately; the Live notice
-  // waits for the load to be slow so fast loads don't flash it mid-speech.
   const [modelLoading, setModelLoading] = useState(false);
   const [modelLoadSlow, setModelLoadSlow] = useState(false);
   const modelLoadTimerRef = useRef<ReturnType<typeof setTimeout>>();
-  // Latched per Live session: once the loading notice has opened the panel, keep
-  // it open after the load so it doesn't collapse and reopen when text arrives.
   const [loadNoticeShown, setLoadNoticeShown] = useState(false);
-  const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
+  const [cardColor, setCardColor] = useState(DEFAULT_CARD_COLOR);
+  const [waveColor, setWaveColor] = useState(DEFAULT_WAVE_COLOR);
+  const [shimmerActive, setShimmerActive] = useState(false);
+  const shimmerTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const cancelTimerRef = useRef<ReturnType<typeof setTimeout>>();
+
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
     tentative: "",
@@ -70,30 +66,61 @@ const RecordingOverlay: React.FC = () => {
   const [phase, setPhase] = useState<StreamPhase>("listening");
   const [workKind, setWorkKind] = useState<StreamWorkKind>("transcribing");
   const [elapsed, setElapsed] = useState(0);
-  // Bumped on each new streaming session so the Live card remounts fresh (replays
-  // the pop-in, and never animates in from the previous panel's open size).
   const [session, setSession] = useState(0);
-  // Overlay placement (top vs bottom of the screen). The Live panel grows downward
-  // from a top overlay (oldest line under the pill) and upward from a bottom one.
   const [position, setPosition] = useState<"top" | "bottom">("bottom");
-  // True once live text overflows the cap. A top overlay fades its top edge only
-  // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [noticeWidth, setNoticeWidth] = useState<number>();
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
-  const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
-  // Live-text scroll-back: the text region "sticks" to the newest line while the
-  // user is at the bottom; if they scroll up to read history, auto-follow pauses
-  // until they scroll back down.
+  // Audio / 5-layer spring-coupled wave refs
+  const targetEnergyRef = useRef(0.03);
+  const targetRichnessRef = useRef(0);
+  const smoothEnergyRef = useRef(0.03);
+  const springPosRef = useRef(0.03);
+  const springVelRef = useRef(0);
+  const smoothRichnessRef = useRef(0);
+  const phaseRef = useRef(0);
+  const captureReadyRef = useRef(false);
+  const waveLayerRefs = useRef<(SVGPathElement | null)[]>([]);
+
   const capRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
   const direction = getLanguageDirection(i18n.language);
 
   useEffect(() => {
+    captureReadyRef.current = captureReady;
+  }, [captureReady]);
+
+  useEffect(() => {
     const setupEventListeners = async () => {
+      // Load initial custom colors
+      try {
+        const settings = await commands.getAppSettings();
+        if (settings.status === "ok") {
+          setPosition(
+            settings.data.overlay_position === "top" ? "top" : "bottom",
+          );
+          if (settings.data.overlay_card_color) {
+            setCardColor(settings.data.overlay_card_color);
+          }
+          if (settings.data.overlay_wave_color) {
+            setWaveColor(settings.data.overlay_wave_color);
+          }
+        }
+      } catch {
+        // Use defaults
+      }
+
+      const unlistenColors = await listen<{
+        cardColor: string;
+        waveColor: string;
+      }>("overlay-colors-changed", (event) => {
+        if (event.payload.cardColor) setCardColor(event.payload.cardColor);
+        if (event.payload.waveColor) setWaveColor(event.payload.waveColor);
+      });
+
       const unlistenNotice = await listen<Notice>("overlay-notice", (event) => {
         clearTimeout(fadeTimerRef.current);
         setNotice(event.payload);
@@ -102,29 +129,36 @@ const RecordingOverlay: React.FC = () => {
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
         clearTimeout(fadeTimerRef.current);
+        clearTimeout(cancelTimerRef.current);
+        setCanceling(false);
         if (!isNoticeState(overlayState)) setNotice(null);
-        // Reset synchronously before settings I/O. A fast microphone can emit
-        // recording-ready while the awaits below are in flight; resetting after
-        // them would overwrite that event and leave the overlay stuck arming.
+
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
-          smoothedLevelsRef.current = Array(16).fill(0);
-          setLevels(Array(WAVE_BARS).fill(0));
+          targetEnergyRef.current = 0.03;
+          targetRichnessRef.current = 0;
+          smoothEnergyRef.current = 0.03;
+          springPosRef.current = 0.03;
+          springVelRef.current = 0;
           setStreamText({ committed: "", tentative: "" });
         }
 
         await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
         try {
           const settings = await commands.getAppSettings();
           if (settings.status === "ok") {
             setPosition(
               settings.data.overlay_position === "top" ? "top" : "bottom",
             );
+            if (settings.data.overlay_card_color) {
+              setCardColor(settings.data.overlay_card_color);
+            }
+            if (settings.data.overlay_wave_color) {
+              setWaveColor(settings.data.overlay_wave_color);
+            }
           }
         } catch {
-          // Keep the previous/default placement if settings can't be read.
+          // Keep previous settings
         }
         setState(overlayState);
         if (overlayState === "streaming") {
@@ -132,7 +166,7 @@ const RecordingOverlay: React.FC = () => {
           setWorkKind("transcribing");
           setElapsed(0);
           setLoadNoticeShown(false);
-          setSession((s) => s + 1); // remount the card fresh for this session
+          setSession((s) => s + 1);
         }
         setIsVisible(true);
       });
@@ -140,11 +174,10 @@ const RecordingOverlay: React.FC = () => {
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
-        // A notice keeps rendering while it fades. Dropping the transcript here
-        // stops a later notice from showing an old session's text.
         clearTimeout(fadeTimerRef.current);
         fadeTimerRef.current = setTimeout(() => {
           setNotice(null);
+          setCanceling(false);
           setStreamText({ committed: "", tentative: "" });
         }, OVERLAY_FADE_MS);
       });
@@ -155,15 +188,20 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
-        const newLevels = event.payload as number[];
-        // Exponential smoothing across the 16 buckets, then take the first N
-        // bars for the shared waveform.
-        const smoothed = smoothedLevelsRef.current.map((prev, i) => {
-          const target = newLevels[i] || 0;
-          return prev * 0.7 + target * 0.3;
-        });
-        smoothedLevelsRef.current = smoothed;
-        setLevels(smoothed.slice(0, WAVE_BARS));
+        const buckets = event.payload as number[];
+        if (!buckets || buckets.length === 0) return;
+        let total = 0;
+        let high = 0;
+        const count = Math.min(16, buckets.length);
+        for (let i = 0; i < count; i++) {
+          const val = buckets[i] || 0;
+          total += val;
+          if (i >= 6) high += val;
+        }
+        const avg = total / count;
+        const highAvg = count > 6 ? high / (count - 6) : 0;
+        targetEnergyRef.current = Math.min(1, 0.035 + Math.pow(avg, 0.65) * 0.965);
+        targetRichnessRef.current = Math.min(1, Math.pow(highAvg, 0.7));
       });
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
@@ -176,10 +214,6 @@ const RecordingOverlay: React.FC = () => {
         if (payload.kind) setWorkKind(payload.kind);
       });
 
-      // The backend ends every `loading_started` with exactly one of completed
-      // or failed, so only those end a load. Other events (e.g. `unloaded` from
-      // the idle watcher) aren't ordered against an in-flight load and must not
-      // clear it.
       const unlistenModel = await listen<ModelStateEvent>(
         "model-state-changed",
         (event) => {
@@ -204,6 +238,7 @@ const RecordingOverlay: React.FC = () => {
       );
 
       return () => {
+        unlistenColors();
         unlistenNotice();
         unlistenShow();
         unlistenHide();
@@ -214,36 +249,139 @@ const RecordingOverlay: React.FC = () => {
         unlistenModel();
         clearTimeout(modelLoadTimerRef.current);
         clearTimeout(fadeTimerRef.current);
+        clearTimeout(shimmerTimerRef.current);
+        clearTimeout(cancelTimerRef.current);
       };
     };
 
     setupEventListeners();
   }, []);
 
-  // Elapsed capture timer starts only once microphone samples are flowing.
+  // 60FPS 5-layer spring-coupled fluid wave engine
+  useEffect(() => {
+    if (!isVisible) return;
+    let rafId = 0;
+
+    const renderWave = () => {
+      const targetEnergy = captureReadyRef.current ? targetEnergyRef.current : 0.03;
+      const targetRichness = captureReadyRef.current ? targetRichnessRef.current : 0;
+
+      const atkRate = targetEnergy > smoothEnergyRef.current ? 0.5 : 0.16;
+      smoothEnergyRef.current =
+        smoothEnergyRef.current * (1 - atkRate) + targetEnergy * atkRate;
+      smoothRichnessRef.current =
+        smoothRichnessRef.current * 0.85 + targetRichness * 0.15;
+
+      const stiffness = 0.24;
+      const damping = 0.74;
+      springVelRef.current =
+        (springVelRef.current +
+          (smoothEnergyRef.current - springPosRef.current) * stiffness) *
+        damping;
+      springPosRef.current = Math.max(
+        0.015,
+        springPosRef.current + springVelRef.current,
+      );
+
+      phaseRef.current += 0.07 + smoothEnergyRef.current * 0.22;
+
+      const W = 180;
+      const midY = 11;
+      const steps = 68;
+      const compressedAmp = Math.pow(springPosRef.current, 0.85) * 8.4;
+
+      for (let l = 0; l < LAYER_CFG.length; l++) {
+        const el = waveLayerRefs.current[l];
+        if (!el) continue;
+        const cfg = LAYER_CFG[l];
+        const bloom = Math.max(
+          0,
+          Math.min(1, (smoothEnergyRef.current - cfg.threshold) / 0.22),
+        );
+        const op =
+          l === 0 ? 0.32 + smoothEnergyRef.current * 0.34 : bloom * cfg.maxOp;
+        el.style.opacity = op.toFixed(3);
+
+        if (op < 0.005) {
+          el.setAttribute("d", "");
+          continue;
+        }
+
+        const pts: string[] = [];
+        const layerAmp =
+          compressedAmp * cfg.ampMul * (l === 0 ? 1 : 0.4 + 0.6 * bloom);
+
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const x = t * W;
+          const env = Math.sin(Math.PI * t);
+          const bell = Math.pow(env, 1.4);
+
+          const wave =
+            Math.sin(t * cfg.freq - phaseRef.current * cfg.speed + cfg.ph) * 0.72 +
+            Math.sin(
+              t * (cfg.freq * 1.75) -
+                phaseRef.current * (cfg.speed * 1.25) +
+                cfg.ph * 1.3,
+            ) *
+              (0.28 * (0.25 + smoothEnergyRef.current * 0.75));
+
+          const y = midY + wave * layerAmp * bell;
+          pts.push(`${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(2)}`);
+        }
+        el.setAttribute("d", pts.join(" "));
+      }
+
+      rafId = requestAnimationFrame(renderWave);
+    };
+
+    rafId = requestAnimationFrame(renderWave);
+    return () => cancelAnimationFrame(rafId);
+  }, [isVisible]);
+
+  // Trigger blur-in wave then shimmer on working label
+  const transcribingLabel = modelLoading
+    ? t("overlay.loadingModel")
+    : t("overlay.transcribing");
+  const isWorking =
+    state === "transcribing" ||
+    state === "processing" ||
+    (state === "streaming" && phase === "working");
+  const activeWorkLabel =
+    state === "processing" || (state === "streaming" && workKind === "polishing")
+      ? t("overlay.processing")
+      : transcribingLabel;
+
+  useEffect(() => {
+    clearTimeout(shimmerTimerRef.current);
+    setShimmerActive(false);
+    if (!isVisible || !isWorking) return;
+
+    const revealMs = activeWorkLabel.length * 24 + 320;
+    shimmerTimerRef.current = setTimeout(() => {
+      setShimmerActive(true);
+    }, revealMs);
+
+    return () => clearTimeout(shimmerTimerRef.current);
+  }, [isVisible, isWorking, activeWorkLabel]);
+
   useEffect(() => {
     if (state !== "streaming" || !isVisible || !captureReady) return;
     const id = setInterval(() => setElapsed((e) => e + 1), 1000);
     return () => clearInterval(id);
   }, [state, isVisible, captureReady]);
 
-  // Stick to the bottom as text streams in — but only while pinned, so a user who
-  // has scrolled up to read history isn't yanked back down by the next chunk.
   useLayoutEffect(() => {
     const el = capRef.current;
     if (!el) return;
-    // Fade the top edge only once text actually overflows the cap.
     setOverflowing(el.scrollHeight > el.clientHeight + 1);
     if (pinnedRef.current) el.scrollTop = el.scrollHeight;
   }, [streamText]);
 
-  // `session` re-runs this when a new Live session starts mid-load (e.g. a
-  // retry during a cold load), since the reset doesn't change the other deps.
   useEffect(() => {
     if (modelLoadSlow && state === "streaming") setLoadNoticeShown(true);
   }, [modelLoadSlow, state, session]);
 
-  // Each fresh streaming session starts pinned to the bottom, fade cleared.
   useEffect(() => {
     pinnedRef.current = true;
     setOverflowing(false);
@@ -254,7 +392,6 @@ const RecordingOverlay: React.FC = () => {
     ? t(noticeDisplay(shownNotice.code).title)
     : "";
 
-  // CSS can't animate to an intrinsic width, so a notice pill gets a measured one.
   useLayoutEffect(() => {
     const probe = noticeProbeRef.current;
     if (!probe) return;
@@ -263,9 +400,8 @@ const RecordingOverlay: React.FC = () => {
     );
   }, [noticeTitle, isVisible]);
 
-  if (!isVisible && !shownNotice) return null;
+  if (!isVisible && !shownNotice && !canceling) return null;
 
-  // Re-pin when the user is within ~a line of the bottom; unpin otherwise.
   const handleStreamScroll = () => {
     const el = capRef.current;
     if (!el) return;
@@ -275,29 +411,93 @@ const RecordingOverlay: React.FC = () => {
   const fmtTime = (s: number) =>
     `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
-  const transcribingLabel = modelLoading
-    ? t("overlay.loadingModel")
-    : t("overlay.transcribing");
+  const handleCancel = () => {
+    if (canceling) return;
+    setCanceling(true);
+    clearTimeout(cancelTimerRef.current);
+    cancelTimerRef.current = setTimeout(() => {
+      commands.cancelOperation();
+    }, 180);
+  };
 
-  // ---- Shared building blocks (one visual language for every overlay form) ----
   const waveform = (
-    <div className={`swave ${captureReady ? "ready" : "arming"}`}>
-      {levels.map((v, i) => (
-        <i
-          key={i}
-          style={{
-            height: `${Math.max(3, Math.min(18, 3 + Math.pow(v, 0.7) * 15))}px`,
+    <div className="sbase-center">
+      <svg
+        className="sh-wave-svg"
+        viewBox="0 0 180 22"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <defs>
+          <linearGradient id="shWaveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="var(--s-accent)" stopOpacity="0.05" />
+            <stop offset="18%" stopColor="var(--s-accent)" stopOpacity="0.75" />
+            <stop offset="50%" stopColor="var(--s-accent-bright)" stopOpacity="1" />
+            <stop offset="82%" stopColor="var(--s-accent)" stopOpacity="0.75" />
+            <stop offset="100%" stopColor="var(--s-accent)" stopOpacity="0.05" />
+          </linearGradient>
+          <linearGradient id="shWaveGradGlow" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="var(--s-accent)" stopOpacity="0" />
+            <stop offset="25%" stopColor="var(--s-accent)" stopOpacity="0.35" />
+            <stop offset="50%" stopColor="var(--s-accent)" stopOpacity="0.5" />
+            <stop offset="75%" stopColor="var(--s-accent)" stopOpacity="0.35" />
+            <stop offset="100%" stopColor="var(--s-accent)" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <path
+          ref={(el) => {
+            waveLayerRefs.current[4] = el;
           }}
+          fill="none"
+          stroke="url(#shWaveGradGlow)"
+          strokeWidth="0.95"
+          strokeLinecap="round"
         />
-      ))}
+        <path
+          ref={(el) => {
+            waveLayerRefs.current[3] = el;
+          }}
+          fill="none"
+          stroke="url(#shWaveGradGlow)"
+          strokeWidth="1.05"
+          strokeLinecap="round"
+        />
+        <path
+          ref={(el) => {
+            waveLayerRefs.current[2] = el;
+          }}
+          fill="none"
+          stroke="url(#shWaveGrad)"
+          strokeWidth="1.15"
+          strokeLinecap="round"
+        />
+        <path
+          ref={(el) => {
+            waveLayerRefs.current[1] = el;
+          }}
+          fill="none"
+          stroke="url(#shWaveGrad)"
+          strokeWidth="1.2"
+          strokeLinecap="round"
+        />
+        <path
+          ref={(el) => {
+            waveLayerRefs.current[0] = el;
+          }}
+          fill="none"
+          stroke="url(#shWaveGrad)"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+        />
+      </svg>
     </div>
   );
 
   const cancelBtn = (
     <button
-      className="sx"
+      className={`sx ${canceling ? "clicked" : ""}`}
       aria-label={t("tray.cancel")}
-      onClick={() => commands.cancelOperation()}
+      onClick={handleCancel}
     >
       <svg viewBox="0 0 16 16" aria-hidden="true">
         <path
@@ -310,13 +510,9 @@ const RecordingOverlay: React.FC = () => {
     </button>
   );
 
-  // dot (left) | waveform (center) | timer + cancel (right) — same structure for
-  // pill & panel, so the Live morph is a pure width change.
   const listeningRow = (showTimer: boolean, showCancel: boolean) => (
     <div className="sbase">
-      <div className="sbase-l">
-        <span className={`sdot ${captureReady ? "ready" : "arming"}`} />
-      </div>
+      <div className="sbase-l" />
       {waveform}
       <div className="sbase-r">
         {showTimer && <span className="stimer">{fmtTime(elapsed)}</span>}
@@ -325,14 +521,24 @@ const RecordingOverlay: React.FC = () => {
     </div>
   );
 
-  // spinner (left) | label (center) | cancel (right) — same 3-zone grid as the
-  // listening row, so the label is centered.
   const workingRow = (label: string, showCancel: boolean) => (
     <div className="sbase">
-      <div className="sbase-l">
-        <span className="sspinner" />
+      <div className="sbase-l" />
+      <div className="sbase-center">
+        <span className={`swork-label ${shimmerActive ? "shimmer" : ""}`}>
+          {shimmerActive
+            ? label
+            : [...label].map((ch, idx) => (
+                <span
+                  key={`${label}-${idx}`}
+                  className="sh-char"
+                  style={{ "--i": idx } as React.CSSProperties}
+                >
+                  {ch === " " ? "\u00A0" : ch}
+                </span>
+              ))}
+        </span>
       </div>
-      <span className="swork-label">{label}</span>
       <div className="sbase-r">{showCancel && cancelBtn}</div>
     </div>
   );
@@ -353,37 +559,35 @@ const RecordingOverlay: React.FC = () => {
     ? () => commands.dismissOverlayNotice()
     : undefined;
 
-  // ---- Live overlay: a pill that sculpts open into a panel ----
+  const stageStyle = {
+    "--sh-card-color": cardColor,
+    "--sh-wave-color": waveColor,
+  } as React.CSSProperties;
+
+  // ---- Live overlay ----
   const liveNotice = state === "live_notice" ? shownNotice : null;
   if (state === "streaming" || liveNotice) {
     const hasText =
       streamText.committed.length > 0 || streamText.tentative.length > 0;
     const working = !liveNotice && phase === "working";
-    // A notice keeps the transcript; with none, the panel explains the notice.
     const noticeText =
       liveNotice && !hasText
         ? (noticeDisplay(liveNotice.code).explanation?.(t) ?? liveNotice.detail)
         : null;
-    // While listening, a slow model load opens the panel with a notice where the
-    // text would be, so speech that isn't transcribing yet doesn't look ignored.
     const loadingNotice = !liveNotice && modelLoadSlow && !working && !hasText;
-    // Keep the panel open whenever there's text — even while finalizing — so the
-    // transcript stays put under a working spinner instead of collapsing and
-    // squishing the text mid-stream. Only fall back to the small working pill
-    // when there was no text to preserve.
     const open = liveNotice
       ? hasText || !!noticeText
       : hasText || loadingNotice || (loadNoticeShown && !working);
     const collapsed = working && !hasText;
 
     return (
-      <div dir={direction} className={`ov-stage ${position}`}>
+      <div dir={direction} className={`ov-stage ${position}`} style={stageStyle}>
         {noticeProbe}
         <div
           key={session}
           className={`scard ${open ? "open" : ""} ${collapsed ? "working" : ""} ${
-            isVisible ? "" : "leaving"
-          } ${noticeClass}`}
+            !isVisible && !canceling ? "leaving" : ""
+          } ${canceling ? "canceling" : ""} ${noticeClass}`}
           style={liveNotice && !open ? { width: noticeWidth } : undefined}
           onClick={dismissNotice}
         >
@@ -405,8 +609,6 @@ const RecordingOverlay: React.FC = () => {
                     {streamText.committed ? streamText.committed + " " : ""}
                   </span>
                   <span className="tentative">{streamText.tentative}</span>
-                  {/* Drop the blinking caret once finalizing — it's no longer
-                      capturing, and a static spinner conveys the work. */}
                   {!working && !loadingNotice && !liveNotice && (
                     <span className="scaret" />
                   )}
@@ -417,40 +619,34 @@ const RecordingOverlay: React.FC = () => {
           {liveNotice
             ? noticeRow
             : working
-              ? workingRow(
-                  workKind === "polishing"
-                    ? t("overlay.processing")
-                    : transcribingLabel,
-                  true,
-                )
+              ? workingRow(activeWorkLabel, true)
               : listeningRow(open, true)}
         </div>
       </div>
     );
   }
 
-  // ---- Minimal overlay: exactly one row at a time — waveform (recording), or a
-  // spinner + label (transcribing / processing). Never both. The pill animates its
-  // width between them; the cancel button is in both rows so it stays put.
+  // ---- Minimal overlay ----
   const working = state === "transcribing" || state === "processing";
-  const workLabel =
-    state === "processing" ? t("overlay.processing") : transcribingLabel;
 
   return (
     <div
       dir={direction}
       className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
+      style={stageStyle}
     >
       {noticeProbe}
       <div
-        className={`scard compact ${working && isVisible ? "cworking" : ""} ${noticeClass}`}
+        className={`scard compact ${working && isVisible ? "cworking" : ""} ${
+          canceling ? "canceling" : ""
+        } ${noticeClass}`}
         style={shownNotice ? { width: noticeWidth } : undefined}
         onClick={dismissNotice}
       >
         {shownNotice
           ? noticeRow
           : working
-            ? workingRow(workLabel, true)
+            ? workingRow(activeWorkLabel, true)
             : listeningRow(false, true)}
       </div>
     </div>

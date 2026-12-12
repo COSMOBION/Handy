@@ -572,6 +572,10 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    #[serde(default = "default_overlay_card_color")]
+    pub overlay_card_color: String,
+    #[serde(default = "default_overlay_wave_color")]
+    pub overlay_wave_color: String,
 }
 
 fn default_model() -> String {
@@ -633,6 +637,14 @@ fn default_overlay_style() -> OverlayStyle {
     return OverlayStyle::None;
     #[cfg(not(target_os = "linux"))]
     return OverlayStyle::Live;
+}
+
+fn default_overlay_card_color() -> String {
+    "#14161b".to_string()
+}
+
+fn default_overlay_wave_color() -> String {
+    "#7dd3fc".to_string()
 }
 
 fn default_vad_enabled() -> bool {
@@ -1076,6 +1088,8 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        overlay_card_color: default_overlay_card_color(),
+        overlay_wave_color: default_overlay_wave_color(),
     }
 }
 
